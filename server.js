@@ -125,13 +125,64 @@ async function classifyShopeeDelivery(rawOrders,wrappedOrders){
 }
 
 
+// Persistent state: PostgreSQL is authoritative when DATABASE_URL is configured.
+// The JSON file remains as a local backup and migration source.
+const { Pool } = require("pg");
+let pgPool = null;
+let persistedState = null;
+let pgWriteQueue = Promise.resolve();
+const emptyState = () => ({tokens:null, alternatives:{}, local:{orders:{}, logs:[]}});
+function cloneState(value){ return JSON.parse(JSON.stringify(value)); }
 function load(){
+  if(persistedState !== null) return cloneState(persistedState);
   try { return JSON.parse(fs.readFileSync(DATA_FILE,"utf8")); }
-  catch { return {tokens:null, alternatives:{}, local:{orders:{}, logs:[]}}; }
+  catch { return emptyState(); }
 }
 function save(db){
-  fs.mkdirSync(DATA_DIR,{recursive:true});
-  fs.writeFileSync(DATA_FILE, JSON.stringify(db,null,2),"utf8");
+  const snapshot = cloneState(db);
+  persistedState = snapshot;
+  try {
+    fs.mkdirSync(DATA_DIR,{recursive:true});
+    fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot,null,2),"utf8");
+  } catch(e) {
+    console.error("Falha ao gravar backup local:", e.message);
+  }
+  if(pgPool){
+    pgWriteQueue = pgWriteQueue.then(() => pgPool.query(
+      "INSERT INTO gb_app_state (id, data, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()",
+      ["main", JSON.stringify(snapshot)]
+    )).catch(e => console.error("Falha ao persistir estado no PostgreSQL:", e.message));
+  }
+}
+async function initializePersistence(){
+  if(process.env.DATABASE_URL){
+    pgPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized:false },
+      max: 5,
+      connectionTimeoutMillis: 10000
+    });
+    await pgPool.query("CREATE TABLE IF NOT EXISTS gb_app_state (id text PRIMARY KEY, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT NOW())");
+    const result = await pgPool.query("SELECT data FROM gb_app_state WHERE id = $1", ["main"]);
+    if(result.rows.length){
+      persistedState = result.rows[0].data;
+      console.log("Estado carregado do PostgreSQL.");
+    } else {
+      let initial = emptyState();
+      try { initial = JSON.parse(fs.readFileSync(DATA_FILE,"utf8")); } catch {}
+      persistedState = initial;
+      await pgPool.query(
+        "INSERT INTO gb_app_state (id, data, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (id) DO NOTHING",
+        ["main", JSON.stringify(initial)]
+      );
+      console.log("Estado inicial migrado para PostgreSQL.");
+    }
+    await pgPool.query("SELECT 1");
+  } else {
+    try { persistedState = JSON.parse(fs.readFileSync(DATA_FILE,"utf8")); }
+    catch { persistedState = emptyState(); }
+    console.warn("DATABASE_URL não configurada: usando armazenamento local temporário.");
+  }
 }
 function b64url(v){return Buffer.from(v).toString("base64url")}
 function sign(v){return crypto.createHmac("sha256",APP_SECRET).update(v).digest("base64url")}
@@ -1015,7 +1066,13 @@ app.get("/api/diagnostico-pedidos",async(req,res)=>{
     res.json({ok:true,shopeeChannelIds:[...shopeeIds],total:data.length,pedidos:data});
   }catch(e){safeJson(res,500,{error:e.message})}
 });
-app.get("/api/health",(req,res)=>res.json({ok:true,time:new Date().toISOString(),version:"3.11.2"}));
-app.get("/",(req,res)=>res.sendFile(path.join(__dirname,"public","index.html"))); app.listen(PORT,()=>console.log("GB Gestao de Pedidos: http://localhost:"+PORT));
+app.get("/api/health",(req,res)=>res.json({ok:true,time:new Date().toISOString(),version:"3.12.0",storage:pgPool?"postgresql":"local-temporario"}));
+app.get("/",(req,res)=>res.sendFile(path.join(__dirname,"public","index.html")));
+initializePersistence().then(()=>{
+  app.listen(PORT,()=>console.log("GB Gestao de Pedidos v3.12.0 iniciado na porta "+PORT));
+}).catch(e=>{
+  console.error("Não foi possível inicializar o armazenamento persistente:", e);
+  process.exit(1);
+});
 
 
