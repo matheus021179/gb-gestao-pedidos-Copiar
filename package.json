@@ -1,6 +1,6 @@
 {
   "name": "gb-gestao-pedidos",
-  "version": "3.11.5",
+  "version": "3.12.0",
   "private": true,
   "description": "GB Gestão de Pedidos — Shopee x Bling — emissão NF-e e envio à SEFAZ",
   "main": "server.js",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "express": "^5.1.0",
-    "dotenv": "^16.6.1"
+    "dotenv": "^16.6.1",
+    "pg": "^8.16.3"
   }
 }
